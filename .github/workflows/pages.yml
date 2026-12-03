@@ -1,0 +1,152 @@
+name: Build, test and deploy Signature demo
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish PUBLIC Pages only after brand permission and approval'
+        required: true
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: fa-fricar-pages
+  cancel-in-progress: false
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and extract approved demonstration archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output FA-FRICAR_GitHub_Pages_Deployment_Package.zip 'https://raw.githubusercontent.com/edubonke/FA-FRICAR/e9d707cb40f1c1112602f26d585822eae8fa5105/FA-FRICAR_GitHub_Pages_Deployment_Package.zip'
+          echo '7774fafe667561ab117db631ead33f2534151f1628bf4ea73a309014b9077fdd  FA-FRICAR_GitHub_Pages_Deployment_Package.zip' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import zipfile, stat
+          archive = Path('FA-FRICAR_GitHub_Pages_Deployment_Package.zip')
+          root = Path('demo-work')
+          with zipfile.ZipFile(archive) as z:
+              assert z.testzip() is None
+              for entry in z.infolist():
+                  p = PurePosixPath(entry.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and '\\' not in entry.filename
+                  assert not stat.S_ISLNK(entry.external_attr >> 16)
+                  if p.parts[0] in {'v3', 'site-root'} or str(p) == 'browser_qa.py':
+                      z.extract(entry, root)
+              for v in ('v3',):
+                  assert (root / v / 'package.json').is_file()
+              assert (root / 'site-root/index.html').is_file()
+          PY
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install, test, type-check and build Signature concept
+        working-directory: demo-work
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          cp site-root/index.html site-root/robots.txt site/
+          touch site/.nojekyll
+          for v in v3; do
+            pushd "$v"
+            # Align the direct esbuild dependency with Vite 8's documented peer
+            # requirement (the original archive pins an incompatible 0.25.x).
+            npm pkg set 'devDependencies.esbuild=0.28.2' 'dependencies.vite=8.4.1'
+            # Node types are required by the Vite config and Node test files.
+            node --input-type=module -e 'import fs from "node:fs"; const p="tsconfig.json"; const c=JSON.parse(fs.readFileSync(p,"utf8")); c.compilerOptions.types=[...new Set([...(c.compilerOptions.types||[]),"node"])]; fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n")'
+            # Regenerate resolution against the corrected manifest; do not
+            # bypass peer dependency validation with --force or --legacy-peer-deps.
+            if [[ -f bun.lock ]]; then
+              bun install
+            else
+              npm install
+            fi
+            npm run test
+            npm run lint
+            VITE_BASE_PATH='./' npm run build
+            test -f dist/index.html
+            popd
+            mkdir -p "site/$v"
+            cp -a "$v/dist/." "site/$v/"
+            cp site-root/robots.txt "site/$v/robots.txt"
+            touch "site/$v/.nojekyll"
+          done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Browser smoke tests (44 route and viewport combinations)
+        working-directory: demo-work
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+          python -m http.server 8765 --bind 127.0.0.1 --directory site &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for i in {1..20}; do
+            if curl -fsS http://127.0.0.1:8765/ >/dev/null; then break; fi
+            sleep 1
+          done
+          # Each route must be a fresh document navigation: Playwright returns
+          # None for same-document fragment navigations, even on success.
+          python - <<'PY'
+          from pathlib import Path
+          path = Path('browser_qa.py')
+          s = path.read_text()
+          old = "     res=page.goto(f'{BASE}/{version}/#{route}',wait_until='networkidle');assert res and res.ok,'build missing or HTTP failure'"
+          assert old in s
+          s = s.replace(old, "     page.goto('about:blank')\n" + old)
+          s = s.replace("for version in ['v1','v2','v3']:", "for version in ['v3']:")
+          path.write_text(s)
+          PY
+          set +e
+          python browser_qa.py
+          result=$?
+          set -e
+          if [[ -f browser-qa-results.json ]]; then
+            python -c 'import json; rows=json.load(open("browser-qa-results.json")); print(json.dumps([r for r in rows if not r["passed"]],indent=2))'
+          fi
+          exit "$result"
+      - name: Retain browser QA results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-qa-results
+          path: demo-work/browser-qa-results.json
+          if-no-files-found: ignore
+      - name: Package tested static output
+        if: github.event_name == 'push' || inputs.publish
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: demo-work/site/v3
+  deploy:
+    if: (github.event_name == 'push' || inputs.publish) && github.ref == 'refs/heads/main'
+    needs: build-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check Pages configuration
+        uses: actions/configure-pages@v5
+      - name: Deploy tested demo site
+        id: deployment
+        uses: actions/deploy-pages@v4
